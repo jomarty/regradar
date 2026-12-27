@@ -1,6 +1,7 @@
 """
 RegRadar - Schritt 1: Inventar der Schwyzer Gesetzsammlung (SRSZ)
-Version 2: folgt auch Links auf Detailseiten und gibt eine Diagnose aus.
+Version 4: wie Version 3, zusätzlich Gliederung nach römischen Ziffern
+(Beschlüsse) und Erkennung ungegliederter Texte (z. B. Bullen, Verträge).
 
 Aufruf:   python regradar_inventar.py
 Benötigt: requests, beautifulsoup4, pypdf (siehe requirements.txt)
@@ -18,19 +19,22 @@ START_URL = "https://www.sz.ch/kanton/gesetze/systematische-gesetzsammlung.html/
 RAW_DIR = Path("data/raw/sz")
 OUT_CSV = Path("data/inventar_sz.csv")
 DEBUG_DIR = Path("data/debug")
-HEADERS = {"User-Agent": "Mozilla/5.0 (RegRadar-Inventar/0.2; privates Forschungsprojekt)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (RegRadar-Inventar/0.4; privates Forschungsprojekt)"}
 PAUSE_SEK = 1.0
-ALT_JAHRE = 30
-KLEIN_PARAGRAPHEN = 5
+ALT_JAHRE = 30            # Erlassdatum mindestens so alt
+NIE_REVIDIERT_JAHRE = 20  # Stand mindestens so alt
+KLEIN_BESTIMMUNGEN = 5
+KLEIN_WOERTER = 800       # für ungegliederte Texte
 
-NR_RE = re.compile(r"\b(\d{3}\.\d{3}(?:\.\d+)?)\b")
-DATUM_RE = re.compile(r"vom\s+(\d{1,2})\.\s*([A-Za-zäöüÄÖÜ]+)\s+(\d{4})")
+NR_RE = re.compile(r"^\s*(\d{3}\.\d{3}(?:\.\d+)?)\s*$")
+DATUM_RE = re.compile(r"[Vv]om\s+(\d{1,2})\.\s*([A-Za-zäöüÄÖÜ]+)\s+(\d{4})")
+STAND_RE = re.compile(r"SRSZ\s+(\d{1,2})\.(\d{1,2})\.(\d{4})")
 MONATE = {m: i + 1 for i, m in enumerate(
     ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
      "August", "September", "Oktober", "November", "Dezember"])}
 
 
-def erlass_datum(text):
+def datum_aus_text(text):
     m = DATUM_RE.search(text or "")
     if not m or m.group(2) not in MONATE:
         return ""
@@ -40,89 +44,78 @@ def erlass_datum(text):
 def typ(titel):
     t = titel.lower()
     for stichwort, wert in [("vereinbarung", "Vereinbarung"), ("konkordat", "Vereinbarung"),
-                            ("verfassung", "Verfassung"), ("regierungsratsbeschluss", "RRB"),
-                            ("kantonsratsbeschluss", "KRB"), ("verordnung", "Verordnung"),
-                            ("reglement", "Reglement"), ("gesetz", "Gesetz")]:
+                            ("übereinkunft", "Vereinbarung"), ("verfassung", "Verfassung"),
+                            ("regierungsratsbeschluss", "RRB"), ("kantonsratsbeschluss", "KRB"),
+                            ("verordnung", "Verordnung"), ("reglement", "Reglement"),
+                            ("tarif", "Tarif"), ("gesetz", "Gesetz")]:
         if stichwort in t:
             return wert
     return "Anderes"
 
 
-def pdf_link_auf_seite(session, url):
-    html = session.get(url, headers=HEADERS, timeout=30).text
+def erlasse_aus_uebersicht(html):
+    """Liest die Tabellen der Übersicht: Zeile = Nummer-Link | 'Titel, vom Datum'."""
     soup = BeautifulSoup(html, "html.parser")
-    for a in soup.find_all("a", href=True):
-        if ".pdf" in a["href"].lower():
-            return urljoin(url, a["href"])
-    return ""
-
-
-def erlasse_aus_uebersicht(session):
-    r = session.get(START_URL, headers=HEADERS, timeout=30)
-    html = r.text
-    DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-    (DEBUG_DIR / "uebersicht.html").write_text(html, encoding="utf-8")
-    soup = BeautifulSoup(html, "html.parser")
-    links = soup.find_all("a", href=True)
-    print(f"Übersicht: HTTP {r.status_code}, {len(html)} Zeichen, {len(links)} Links")
-
-    gefunden = {}
-    for a in links:
-        href = a["href"]
-        text = " ".join(a.get_text(" ").split())
-        m = NR_RE.search(text) or NR_RE.search(href.split("/")[-1].replace("_", "."))
+    erlasse, rubrik = {}, ""
+    for tr in soup.find_all("tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 2:
+            continue
+        a = tds[0].find("a", href=True)
+        text_links = " ".join(tds[0].get_text(" ").split())
+        text_rechts = " ".join(tds[1].get_text(" ").split())
+        if a is None or ".pdf" not in a["href"].lower():
+            # Rubrikzeile (z. B. «40 Planungs- und Baurecht»)
+            if text_rechts and text_links.isdigit():
+                rubrik = f"{text_links} {text_rechts}"
+            continue
+        m = NR_RE.match(a.get_text())
         if not m:
             continue
         nr = m.group(1)
-        umgebung = " ".join(a.parent.get_text(" ").split()) if a.parent else text
-        titel = text if len(text) > 12 else umgebung
-        titel = NR_RE.sub("", titel, count=1).strip(" -–")
-        gefunden.setdefault(nr, {"srsz_nr": nr, "titel": titel,
-                                 "link": urljoin(START_URL, href)})
-
-    print(f"{len(gefunden)} Links mit SRSZ-Nummer gefunden")
-    if not gefunden:
-        print("Kommt die Nummer im HTML überhaupt vor?",
-              "ja" if "140.610" in html else "nein")
-        print("Beispiele der gefundenen Links:")
-        for a in links[:40]:
-            print("  ", " ".join(a.get_text(" ").split())[:60], "->", a["href"][:100])
-        return []
-
-    for e in gefunden.values():
-        if ".pdf" in e["link"].lower():
-            e["pdf_url"] = e["link"]
-        else:
-            try:
-                e["pdf_url"] = pdf_link_auf_seite(session, e["link"])
-            except Exception:
-                e["pdf_url"] = ""
-            time.sleep(PAUSE_SEK)
-    ohne = [e["srsz_nr"] for e in gefunden.values() if not e["pdf_url"]]
-    if ohne:
-        print(f"{len(ohne)} Erlasse ohne PDF-Link, z. B.: {ohne[:5]}")
-    return [e for e in gefunden.values() if e["pdf_url"]]
+        titel = re.sub(r",?\s*vom\s+\d{1,2}\.\s*\S+\s+\d{4}\s*$", "", text_rechts).strip()
+        erlasse.setdefault(nr, {
+            "srsz_nr": nr, "titel": titel, "rubrik": rubrik,
+            "erlassdatum": datum_aus_text(text_rechts),
+            "pdf_url": urljoin(START_URL, a["href"]),
+        })
+    return list(erlasse.values())
 
 
 def pdf_kennzahlen(pfad):
     reader = PdfReader(str(pfad))
     text = "\n".join((p.extract_text() or "") for p in reader.pages)
-    paragraphen = set(re.findall(r"^\s*§\s*(\d+[a-z]?)", text, re.M))
-    stand = re.search(r"Stand[^\d]{0,20}(\d{1,2}\.\s*\d{1,2}\.\s*\d{4})", text)
+    paragraphen = set(re.findall(r"^\s*§\s*(\d+[a-z]?)\b", text, re.M))
+    artikel = set(re.findall(r"^\s*Art\.\s*(\d+[a-z]?)\b", text, re.M))
+    ziffern = set(re.findall(r"(?:^|\s)\**\s*([IVX]{1,5})\.\**\s", text, re.M))
+    zaehlung = {"§": len(paragraphen), "Art.": len(artikel), "Ziffern": len(ziffern)}
+    gliederung = max(zaehlung, key=zaehlung.get)
+    if zaehlung[gliederung] == 0:
+        gliederung = "keine"
+    stand = STAND_RE.search(text)
+    vom = re.search(r"\((Vom[^)]*)\)", text)
     return {
         "seiten": len(reader.pages),
         "woerter": len(text.split()),
-        "paragraphen": len(paragraphen),
-        "stand_pdf": stand.group(1).replace(" ", "") if stand else "",
-        "erste_zeilen": " ".join(text.split()[:40]),
+        "bestimmungen": zaehlung.get(gliederung, 0),
+        "gliederung": gliederung,
+        "stand": date(int(stand.group(3)), int(stand.group(2)), int(stand.group(1))).isoformat() if stand else "",
+        "datum_pdf": datum_aus_text(vom.group(1)) if vom else "",
     }
+
+
+def jahre_seit(iso):
+    return date.today().year - int(iso[:4]) if iso else ""
 
 
 def main():
     RAW_DIR.mkdir(parents=True, exist_ok=True)
+    DEBUG_DIR.mkdir(parents=True, exist_ok=True)
     s = requests.Session()
-    erlasse = erlasse_aus_uebersicht(s)
-    print(f"{len(erlasse)} Erlasse mit PDF-Link")
+    r = s.get(START_URL, headers=HEADERS, timeout=30)
+    (DEBUG_DIR / "uebersicht.html").write_text(r.text, encoding="utf-8")
+    erlasse = erlasse_aus_uebersicht(r.text)
+    print(f"Übersicht: HTTP {r.status_code}, {len(erlasse)} Erlasse gefunden")
     if not erlasse:
         print("Abbruch: keine Erlasse gefunden. Bitte diese Ausgabe an Copilot senden.")
         return
@@ -131,22 +124,25 @@ def main():
     for i, e in enumerate(sorted(erlasse, key=lambda x: x["srsz_nr"]), 1):
         pfad = RAW_DIR / f"{e['srsz_nr']}.pdf"
         try:
-            r = s.get(e["pdf_url"], headers=HEADERS, timeout=60)
-            r.raise_for_status()
-            pfad.write_bytes(r.content)
+            resp = s.get(e["pdf_url"], headers=HEADERS, timeout=60)
+            resp.raise_for_status()
+            pfad.write_bytes(resp.content)
             k = pdf_kennzahlen(pfad)
         except Exception as ex:
             fehler.append((e["srsz_nr"], str(ex)))
             continue
-        datum = erlass_datum(e["titel"]) or erlass_datum(k["erste_zeilen"])
-        alter = date.today().year - int(datum[:4]) if datum else ""
+        datum = e["erlassdatum"] or k["datum_pdf"]
+        alter, stand_alter = jahre_seit(datum), jahre_seit(k["stand"])
         zeilen.append({
             "srsz_nr": e["srsz_nr"], "titel": e["titel"], "typ": typ(e["titel"]),
-            "erlassdatum": datum, "alter_jahre": alter,
-            "stand_pdf": k["stand_pdf"], "seiten": k["seiten"],
-            "paragraphen": k["paragraphen"], "woerter": k["woerter"],
+            "rubrik": e["rubrik"], "erlassdatum": datum, "alter_jahre": alter,
+            "stand": k["stand"], "jahre_seit_stand": stand_alter,
+            "seiten": k["seiten"], "bestimmungen": k["bestimmungen"],
+            "gliederung": k["gliederung"], "woerter": k["woerter"],
             "flag_alt": "x" if alter != "" and alter >= ALT_JAHRE else "",
-            "flag_klein": "x" if k["paragraphen"] and k["paragraphen"] <= KLEIN_PARAGRAPHEN else "",
+            "flag_nie_revidiert": "x" if stand_alter != "" and stand_alter >= NIE_REVIDIERT_JAHRE else "",
+            "flag_klein": "x" if (0 < k["bestimmungen"] <= KLEIN_BESTIMMUNGEN
+                                 or k["woerter"] < KLEIN_WOERTER) else "",
             "sha256": hashlib.sha256(pfad.read_bytes()).hexdigest(),
             "pdf_url": e["pdf_url"], "abgerufen": date.today().isoformat(),
         })
@@ -163,10 +159,12 @@ def main():
 
     print("\n--- Kontrolle ---")
     print(f"Erlasse im Inventar: {len(zeilen)} | Fehler: {len(fehler)}")
-    for feld in ["erlassdatum", "stand_pdf", "paragraphen"]:
+    for feld in ["titel", "erlassdatum", "stand"]:
         print(f"Ohne {feld}: {sum(1 for z in zeilen if not z[feld])}")
-    print(f"Markiert alt: {sum(1 for z in zeilen if z['flag_alt'])}")
-    print(f"Markiert klein: {sum(1 for z in zeilen if z['flag_klein'])}")
+    for g in ["§", "Art.", "Ziffern", "keine"]:
+        print(f"Gliederung {g}: {sum(1 for z in zeilen if z['gliederung'] == g)}")
+    for flag in ["flag_alt", "flag_nie_revidiert", "flag_klein"]:
+        print(f"Markiert {flag[5:]}: {sum(1 for z in zeilen if z[flag])}")
     for nr, msg in fehler[:10]:
         print("Fehler:", nr, msg)
     print(f"\nGespeichert: {OUT_CSV}")
