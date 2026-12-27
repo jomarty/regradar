@@ -1,15 +1,9 @@
 """
 RegRadar - Schritt 1: Inventar der Schwyzer Gesetzsammlung (SRSZ)
-
-Liest die Übersichtsseite der SRSZ, lädt alle verlinkten Erlass-PDFs
-und erstellt daraus eine Inventartabelle (CSV).
+Version 2: folgt auch Links auf Detailseiten und gibt eine Diagnose aus.
 
 Aufruf:   python regradar_inventar.py
-Benötigt: pip install requests beautifulsoup4 pypdf
-
-Hinweis: Der Aufbau der Webseite und der PDFs ist noch nicht geprüft.
-Das Skript gibt deshalb am Ende eine Kontrolle aus. Bitte Ergebnis
-stichprobenweise prüfen.
+Benötigt: requests, beautifulsoup4, pypdf (siehe requirements.txt)
 """
 import csv, hashlib, re, time
 from datetime import date
@@ -23,10 +17,11 @@ from pypdf import PdfReader
 START_URL = "https://www.sz.ch/kanton/gesetze/systematische-gesetzsammlung.html/8756-8757-10021-11689"
 RAW_DIR = Path("data/raw/sz")
 OUT_CSV = Path("data/inventar_sz.csv")
-HEADERS = {"User-Agent": "RegRadar-Inventar/0.1 (privates Forschungsprojekt)"}
-PAUSE_SEK = 1.0          # schonender Abruf
-ALT_JAHRE = 30           # Schwellenwert «alt»
-KLEIN_PARAGRAPHEN = 5    # Schwellenwert «klein»
+DEBUG_DIR = Path("data/debug")
+HEADERS = {"User-Agent": "Mozilla/5.0 (RegRadar-Inventar/0.2; privates Forschungsprojekt)"}
+PAUSE_SEK = 1.0
+ALT_JAHRE = 30
+KLEIN_PARAGRAPHEN = 5
 
 NR_RE = re.compile(r"\b(\d{3}\.\d{3}(?:\.\d+)?)\b")
 DATUM_RE = re.compile(r"vom\s+(\d{1,2})\.\s*([A-Za-zäöüÄÖÜ]+)\s+(\d{4})")
@@ -36,7 +31,7 @@ MONATE = {m: i + 1 for i, m in enumerate(
 
 
 def erlass_datum(text):
-    m = DATUM_RE.search(text)
+    m = DATUM_RE.search(text or "")
     if not m or m.group(2) not in MONATE:
         return ""
     return date(int(m.group(3)), MONATE[m.group(2)], int(m.group(1))).isoformat()
@@ -53,27 +48,60 @@ def typ(titel):
     return "Anderes"
 
 
-def erlasse_aus_uebersicht(session):
-    html = session.get(START_URL, headers=HEADERS, timeout=30).text
+def pdf_link_auf_seite(session, url):
+    html = session.get(url, headers=HEADERS, timeout=30).text
     soup = BeautifulSoup(html, "html.parser")
-    gefunden = {}
     for a in soup.find_all("a", href=True):
+        if ".pdf" in a["href"].lower():
+            return urljoin(url, a["href"])
+    return ""
+
+
+def erlasse_aus_uebersicht(session):
+    r = session.get(START_URL, headers=HEADERS, timeout=30)
+    html = r.text
+    DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+    (DEBUG_DIR / "uebersicht.html").write_text(html, encoding="utf-8")
+    soup = BeautifulSoup(html, "html.parser")
+    links = soup.find_all("a", href=True)
+    print(f"Übersicht: HTTP {r.status_code}, {len(html)} Zeichen, {len(links)} Links")
+
+    gefunden = {}
+    for a in links:
         href = a["href"]
         text = " ".join(a.get_text(" ").split())
-        if not href.lower().endswith(".pdf"):
-            continue
-        # Nummer aus Linktext oder Dateiname (z. B. 140_610.pdf)
         m = NR_RE.search(text) or NR_RE.search(href.split("/")[-1].replace("_", "."))
         if not m:
             continue
         nr = m.group(1)
-        # Titel: Linktext, sonst Text des umgebenden Elements
         umgebung = " ".join(a.parent.get_text(" ").split()) if a.parent else text
         titel = text if len(text) > 12 else umgebung
         titel = NR_RE.sub("", titel, count=1).strip(" -–")
         gefunden.setdefault(nr, {"srsz_nr": nr, "titel": titel,
-                                 "pdf_url": urljoin(START_URL, href)})
-    return list(gefunden.values())
+                                 "link": urljoin(START_URL, href)})
+
+    print(f"{len(gefunden)} Links mit SRSZ-Nummer gefunden")
+    if not gefunden:
+        print("Kommt die Nummer im HTML überhaupt vor?",
+              "ja" if "140.610" in html else "nein")
+        print("Beispiele der gefundenen Links:")
+        for a in links[:40]:
+            print("  ", " ".join(a.get_text(" ").split())[:60], "->", a["href"][:100])
+        return []
+
+    for e in gefunden.values():
+        if ".pdf" in e["link"].lower():
+            e["pdf_url"] = e["link"]
+        else:
+            try:
+                e["pdf_url"] = pdf_link_auf_seite(session, e["link"])
+            except Exception:
+                e["pdf_url"] = ""
+            time.sleep(PAUSE_SEK)
+    ohne = [e["srsz_nr"] for e in gefunden.values() if not e["pdf_url"]]
+    if ohne:
+        print(f"{len(ohne)} Erlasse ohne PDF-Link, z. B.: {ohne[:5]}")
+    return [e for e in gefunden.values() if e["pdf_url"]]
 
 
 def pdf_kennzahlen(pfad):
@@ -94,7 +122,10 @@ def main():
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     s = requests.Session()
     erlasse = erlasse_aus_uebersicht(s)
-    print(f"{len(erlasse)} Erlasse mit PDF-Link gefunden")
+    print(f"{len(erlasse)} Erlasse mit PDF-Link")
+    if not erlasse:
+        print("Abbruch: keine Erlasse gefunden. Bitte diese Ausgabe an Copilot senden.")
+        return
 
     zeilen, fehler = [], []
     for i, e in enumerate(sorted(erlasse, key=lambda x: x["srsz_nr"]), 1):
@@ -122,19 +153,20 @@ def main():
         print(f"[{i}/{len(erlasse)}] {e['srsz_nr']}")
         time.sleep(PAUSE_SEK)
 
+    if not zeilen:
+        print("Keine PDFs verarbeitet. Fehler:", fehler[:5])
+        return
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     with OUT_CSV.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=list(zeilen[0].keys()), delimiter=";")
         w.writeheader(); w.writerows(zeilen)
 
-    # Kontrolle
     print("\n--- Kontrolle ---")
     print(f"Erlasse im Inventar: {len(zeilen)} | Fehler: {len(fehler)}")
     for feld in ["erlassdatum", "stand_pdf", "paragraphen"]:
-        leer = sum(1 for z in zeilen if not z[feld])
-        print(f"Ohne {feld}: {leer}")
-    print(f"Markiert alt (>= {ALT_JAHRE} J.): {sum(1 for z in zeilen if z['flag_alt'])}")
-    print(f"Markiert klein (<= {KLEIN_PARAGRAPHEN} §): {sum(1 for z in zeilen if z['flag_klein'])}")
+        print(f"Ohne {feld}: {sum(1 for z in zeilen if not z[feld])}")
+    print(f"Markiert alt: {sum(1 for z in zeilen if z['flag_alt'])}")
+    print(f"Markiert klein: {sum(1 for z in zeilen if z['flag_klein'])}")
     for nr, msg in fehler[:10]:
         print("Fehler:", nr, msg)
     print(f"\nGespeichert: {OUT_CSV}")
